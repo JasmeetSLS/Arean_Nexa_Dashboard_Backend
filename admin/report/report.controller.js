@@ -2973,70 +2973,91 @@ exports.getTVFilters = async (req, res) => {
 // NEXA APIs
 // ==========================================
 
+exports.getNexaFilters = async (req, res) => {
+  try {
+    const nexaProjects = ['Nexa_L1_RM&EVRM', 'Nexa_L1_SRM', 'Nexa_L2_RM_SRM_EVRM'];
+
+    // Fetch distinct dates across all Nexa projects
+    const [dates] = await pool.query(
+      `SELECT DISTINCT date
+       FROM participants
+       WHERE project_name IN (?) 
+         AND date IS NOT NULL
+       ORDER BY date DESC`,
+      [nexaProjects]
+    );
+
+    return res.json({
+      success: true,
+      dates: dates.map(d => d.date)
+    });
+
+  } catch (err) {
+    console.error('[getNexaFilters]', err);
+    res.status(500).json({ success: false, error: err.message });
+  }
+};
+
 exports.exportNexaDailyReport = async (req, res) => {
   try {
-    const { project, date } = req.query;
+    const { date } = req.query;
 
     if (!date) {
       return res.status(400).json({ success: false, error: 'date is required (YYYY-MM-DD)' });
     }
-    if (!project) {
-      return res.status(400).json({ success: false, error: 'project is required' });
-    }
 
-    // 1. FETCH DATA
-    const [participants] = await pool.query(
-      `SELECT p.*, 
-              d.round_status, d.status AS cert_status, 
-              t.name AS trainer_name, t.agency
-       FROM participants p
-       LEFT JOIN dashboard d ON d.mpin = p.mpin
-       LEFT JOIN trainers t ON t.username = p.trainer_id
-       WHERE p.date = ? AND p.project_name = ?
-       ORDER BY p.region, STR_TO_DATE(p.time_from, '%h:%i %p'), p.mpin`,
-      [date, project]
-    );
+    const nexaProjects = ['Nexa_L1_RM&EVRM', 'Nexa_L1_SRM', 'Nexa_L2_RM_SRM_EVRM'];
+    const now = new Date();
 
-    if (!participants.length) {
-      return res.status(404).json({ success: false, error: 'No data found' });
-    }
-
-    const now = new Date(); // API hit time (local)
-
-    // Date-only helper for Excel: avoids timezone shifting "2026-11-19" to "2026-11-18"
+    // Helper: Date-only for Excel
     const toExcelDateOnly = (dateStr) => {
       const [y, m, d] = String(dateStr).split('-').map(Number);
       return new Date(Date.UTC(y, m - 1, d));
     };
 
-    // Parse "9:30 AM" into a full local Date on the given date
-    const parseTimeToDate = (dateStr, timeStr) => {
-      if (!timeStr) return null;
-      const match = String(timeStr).trim().match(/^(\d{1,2}):(\d{2})\s*(AM|PM)$/i);
-      if (!match) return null;
-      let h = parseInt(match[1], 10);
-      const m = parseInt(match[2], 10);
-      const ampm = match[3].toUpperCase();
-      if (ampm === 'PM' && h !== 12) h += 12;
-      if (ampm === 'AM' && h === 12) h = 0;
-      const d = new Date(dateStr + 'T00:00:00');
-      if (isNaN(d.getTime())) return null;
-      d.setHours(h, m, 0, 0);
-      return d;
-    };
+    // 1. FETCH PARTICIPANTS
+    const [participants] = await pool.query(
+      `SELECT p.*, 
+              d.round_status, d.status AS cert_status, d.marks AS total_score, d.percentage,
+              t.name AS trainer_name, t.agency
+       FROM participants p
+       LEFT JOIN dashboard d ON d.mpin = p.mpin
+       LEFT JOIN trainers t ON t.username = p.trainer_id
+       WHERE p.date = ? AND p.project_name IN (?)
+       ORDER BY p.region, STR_TO_DATE(p.time_from, '%h:%i %p'), p.mpin`,
+      [date, nexaProjects]
+    );
 
-    const enriched = participants.map(p => {
-      const slotEnd = parseTimeToDate(date, p.time_to);
-      const slotCompleted = slotEnd ? slotEnd < now : false;
-      const isAppeared = ['Completed', 'In Progress'].includes(p.round_status);
-      const certStatusStr = isAppeared ? (p.cert_status === 'Pass' ? 'Yes' : 'No') : '';
-      return { ...p, slotCompleted, isAppeared, certStatusStr };
+    if (!participants.length) {
+      return res.status(404).json({ success: false, error: 'No data found for the selected date' });
+    }
+
+    // 2. FETCH ROUND SCORES
+    const mpins = participants.map(p => p.mpin);
+    const [rounds] = await pool.query(
+      `SELECT mpin, round_name, score FROM participant_rounds WHERE mpin IN (?)`,
+      [mpins]
+    );
+
+    const roundMap = {};
+    rounds.forEach(r => {
+      (roundMap[r.mpin] ||= {})[r.round_name] = r.score !== null ? Number(r.score) : null;
     });
 
-    // Dynamic roles
-    const rolesSet = [...new Set(enriched.map(p => p.role).filter(Boolean))].sort();
-    const roles = rolesSet.length ? rolesSet : ['Unknown'];
-    const numRoles = roles.length;
+    // 3. FETCH ROUND CONFIG
+    const [configs] = await pool.query(
+      `SELECT project_name, rounds, total_score FROM project_round_config WHERE project_name IN (?)`,
+      [nexaProjects]
+    );
+
+    const projectRounds = {};
+    const projectMaxMarks = {};
+    
+    configs.forEach(c => {
+      const parsed = typeof c.rounds === 'string' ? JSON.parse(c.rounds) : c.rounds;
+      projectRounds[c.project_name] = parsed.map(r => r.name);
+      projectMaxMarks[c.project_name] = Number(c.total_score) || 0;
+    });
 
     const wb = new ExcelJS.Workbook();
 
@@ -3045,239 +3066,342 @@ exports.exportNexaDailyReport = async (req, res) => {
     // ==========================================
     const wsSummary = wb.addWorksheet('Summary');
 
-    const row1 = ['MAIN ROUND DATE', 'REGION'];
-    let colIdx = 2;
-
-    const groups = [
-      { label: 'Mapped', count: numRoles + 1 },
-      { label: 'Expected Attendance as per Last Time Slots', count: numRoles + 1 },
-      { label: 'Appeared', count: numRoles + 1 },
-      { label: 'Certified', count: numRoles + 1 },
+    const h1 = [
+      'Date', 'Region',
+      'L1', '', '', '', '',
+      'L2', '', '', '', '',
+      'Overall(l1&l2)', '', '', '', ''
+    ];
+    const h2 = [
+      '', '',
+      'Eligible', 'Completed', 'Pending', 'Pass', 'Pass% on Completed',
+      'Eligible', 'Completed', 'Pending', 'Pass', 'Pass% on Completed',
+      'Total', 'Total Completed', 'Total Pending', 'Total Pass', 'Pass % On Completion'
     ];
 
-    groups.forEach(g => { row1[colIdx] = g.label; colIdx += g.count; });
-    row1[colIdx] = 'Appeared %(As per Slots)'; colIdx++;
-    row1[colIdx] = '% (as per Mapped)'; colIdx++;
-    row1[colIdx] = 'Certified %';
-    for (let i = 0; i < row1.length; i++) if (row1[i] === undefined) row1[i] = '';
-    wsSummary.addRow(row1);
-
-    const row2 = ['', ''];
-    groups.forEach(() => { roles.forEach(r => row2.push(r)); row2.push('Total'); });
-    row2.push(''); row2.push('');
-    roles.forEach(r => row2.push(r));
-    row2.push('Total');
-    wsSummary.addRow(row2);
-
-    // Merge header groups
-    let mergeCol = 3;
-    groups.forEach(g => {
-      wsSummary.mergeCells(1, mergeCol, 1, mergeCol + g.count - 1);
-      mergeCol += g.count;
-    });
-    wsSummary.mergeCells(1, mergeCol, 2, mergeCol); mergeCol++;
-    wsSummary.mergeCells(1, mergeCol, 2, mergeCol); mergeCol++;
-    wsSummary.mergeCells(1, mergeCol, 1, mergeCol + numRoles);
+    wsSummary.addRow(h1);
+    wsSummary.addRow(h2);
 
     wsSummary.mergeCells('A1:A2');
     wsSummary.mergeCells('B1:B2');
+    wsSummary.mergeCells('C1:G1');
+    wsSummary.mergeCells('H1:L1');
+    wsSummary.mergeCells('M1:Q1');
 
-    [1, 2].forEach(r => {
-      wsSummary.getRow(r).eachCell({ includeEmpty: true }, cell => {
+    [1, 2].forEach(rowNum => {
+      wsSummary.getRow(rowNum).eachCell({ includeEmpty: true }, (cell) => {
         cell.font = { bold: true, size: 10, color: { argb: 'FF000000' } };
         cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFD9D9D9' } };
         cell.alignment = { vertical: 'middle', horizontal: 'center', wrapText: true };
         cell.border = { top: { style: 'thin' }, left: { style: 'thin' }, bottom: { style: 'thin' }, right: { style: 'thin' } };
       });
     });
-    wsSummary.getRow(1).height = 30;
-    wsSummary.getRow(2).height = 20;
 
-    const regions = [...new Set(enriched.map(p => p.region).filter(Boolean))].sort();
+    const getStats = (rows) => {
+      const eligible = rows.length;
+      const completed = rows.filter(r => r.round_status === 'Completed').length;
+      const pending = rows.filter(r => r.round_status !== 'Completed').length;
+      const pass = rows.filter(r => r.cert_status === 'Pass').length;
+      const passPct = completed > 0 ? pass / completed : 0;
+      return { eligible, completed, pending, pass, passPct };
+    };
 
-    let gtMapped = Array(numRoles).fill(0), gtMappedT = 0;
-    let gtExpected = Array(numRoles).fill(0), gtExpectedT = 0;
-    let gtApp = Array(numRoles).fill(0), gtAppT = 0;
-    let gtCert = Array(numRoles).fill(0), gtCertT = 0;
-
-    const pctStartCol = 3 + 4 * (numRoles + 1);
+    const regions = [...new Set(participants.map(p => p.region).filter(Boolean))].sort();
+    let gtL1 = { eligible: 0, completed: 0, pending: 0, pass: 0 };
+    let gtL2 = { eligible: 0, completed: 0, pending: 0, pass: 0 };
 
     regions.forEach(reg => {
-      const rRows = enriched.filter(p => p.region === reg);
+      const regRows = participants.filter(p => p.region === reg);
+      const l1Rows = regRows.filter(p => p.level === 'L1');
+      const l2Rows = regRows.filter(p => p.level === 'L2');
 
-      const mapped   = roles.map(role => rRows.filter(p => p.role === role).length);
-      const expected = roles.map(role => rRows.filter(p => p.role === role && p.slotCompleted).length);
-      const app      = roles.map(role => rRows.filter(p => p.role === role && p.isAppeared).length);
-      const cert     = roles.map(role => rRows.filter(p => p.role === role && p.isAppeared && p.cert_status === 'Pass').length);
+      const l1 = getStats(l1Rows);
+      const l2 = getStats(l2Rows);
+      const overall = getStats(regRows);
 
-      const tMap = mapped.reduce((a, b) => a + b, 0);
-      const tExp = expected.reduce((a, b) => a + b, 0);
-      const tApp = app.reduce((a, b) => a + b, 0);
-      const tCert = cert.reduce((a, b) => a + b, 0);
-
-      mapped.forEach((v, i) => gtMapped[i] += v); gtMappedT += tMap;
-      expected.forEach((v, i) => gtExpected[i] += v); gtExpectedT += tExp;
-      app.forEach((v, i) => gtApp[i] += v); gtAppT += tApp;
-      cert.forEach((v, i) => gtCert[i] += v); gtCertT += tCert;
-
-      const appPctSlots = tExp > 0 ? tApp / tExp : 0;
-      const appPctMapped = tMap > 0 ? tApp / tMap : 0;
-      const certPctPerRole = roles.map((r, i) => app[i] > 0 ? cert[i] / app[i] : 0);
-      const certPctTotal = tApp > 0 ? tCert / tApp : 0;
+      ['eligible', 'completed', 'pending', 'pass'].forEach(k => {
+        gtL1[k] += l1[k];
+        gtL2[k] += l2[k];
+      });
 
       const row = wsSummary.addRow([
         toExcelDateOnly(date), reg,
-        ...mapped, tMap,
-        ...expected, tExp,
-        ...app, tApp,
-        ...cert, tCert,
-        appPctSlots, appPctMapped,
-        ...certPctPerRole, certPctTotal
+        l1.eligible, l1.completed, l1.pending, l1.pass, l1.passPct,
+        l2.eligible, l2.completed, l2.pending, l2.pass, l2.passPct,
+        overall.eligible, overall.completed, overall.pending, overall.pass, overall.passPct
       ]);
 
       row.eachCell({ includeEmpty: true }, (cell, c) => {
         cell.alignment = { vertical: 'middle', horizontal: 'center' };
         cell.border = { top: { style: 'thin' }, left: { style: 'thin' }, bottom: { style: 'thin' }, right: { style: 'thin' } };
         if (c === 1) cell.numFmt = 'dd-mmm-yy';
-      });
-
-      [pctStartCol, pctStartCol + 1,
-       ...Array.from({ length: numRoles + 1 }, (_, i) => pctStartCol + 2 + i)
-      ].forEach(ci => {
-        const cell = row.getCell(ci);
-        if (cell.value !== null && cell.value !== undefined) cell.numFmt = '0%';
+        if ([7, 12, 17].includes(c)) cell.numFmt = '0%';
       });
     });
 
-    // Grand total
-    const gtAppPctSlots = gtExpectedT > 0 ? gtAppT / gtExpectedT : 0;
-    const gtAppPctMapped = gtMappedT > 0 ? gtAppT / gtMappedT : 0;
-    const gtCertPctPerRole = roles.map((r, i) => gtApp[i] > 0 ? gtCert[i] / gtApp[i] : 0);
-    const gtCertPctTotal = gtAppT > 0 ? gtCertT / gtAppT : 0;
+    const gtOverall = {
+      eligible: gtL1.eligible + gtL2.eligible,
+      completed: gtL1.completed + gtL2.completed,
+      pending: gtL1.pending + gtL2.pending,
+      pass: gtL1.pass + gtL2.pass
+    };
+    const gtL1Pct = gtL1.completed > 0 ? gtL1.pass / gtL1.completed : 0;
+    const gtL2Pct = gtL2.completed > 0 ? gtL2.pass / gtL2.completed : 0;
+    const gtOverallPct = gtOverall.completed > 0 ? gtOverall.pass / gtOverall.completed : 0;
 
     const gtRow = wsSummary.addRow([
       'Grand Total', '',
-      ...gtMapped, gtMappedT,
-      ...gtExpected, gtExpectedT,
-      ...gtApp, gtAppT,
-      ...gtCert, gtCertT,
-      gtAppPctSlots, gtAppPctMapped,
-      ...gtCertPctPerRole, gtCertPctTotal
+      gtL1.eligible, gtL1.completed, gtL1.pending, gtL1.pass, gtL1Pct,
+      gtL2.eligible, gtL2.completed, gtL2.pending, gtL2.pass, gtL2Pct,
+      gtOverall.eligible, gtOverall.completed, gtOverall.pending, gtOverall.pass, gtOverallPct
     ]);
 
-    gtRow.eachCell({ includeEmpty: true }, cell => {
+    gtRow.eachCell({ includeEmpty: true }, (cell, c) => {
       cell.font = { bold: true };
       cell.alignment = { vertical: 'middle', horizontal: 'center' };
       cell.border = { top: { style: 'thin' }, left: { style: 'thin' }, bottom: { style: 'thin' }, right: { style: 'thin' } };
-    });
-    [pctStartCol, pctStartCol + 1,
-     ...Array.from({ length: numRoles + 1 }, (_, i) => pctStartCol + 2 + i)
-    ].forEach(ci => {
-      const cell = gtRow.getCell(ci);
-      if (cell.value !== null && cell.value !== undefined) cell.numFmt = '0%';
+      if ([7, 12, 17].includes(c)) cell.numFmt = '0%';
     });
 
-    wsSummary.getColumn(1).width = 16;
+    wsSummary.getColumn(1).width = 14;
     wsSummary.getColumn(2).width = 10;
-    const lastSummaryCol = 2 + (numRoles + 1) * 4 + 2 + numRoles + 1;
-    for (let i = 3; i <= lastSummaryCol; i++) wsSummary.getColumn(i).width = 12;
+    for (let i = 3; i <= 17; i++) wsSummary.getColumn(i).width = 12;
 
     // ==========================================
-    // SHEET 2: STATUS
+    // SHEET 2: TRAINER SUMMARY
+    // ==========================================
+    const wsTrainer = wb.addWorksheet('Trainer Summary');
+
+    const tHeaders = [
+      { header: 'SN', key: 'sn', width: 8 },
+      { header: 'Agency', key: 'agency', width: 15 },
+      { header: 'Trainer', key: 'trainer', width: 25 },
+      { header: 'Total Eligible', key: 'tot_elig', width: 15 },
+      { header: 'L1\nEligible', key: 'l1_elig', width: 12 },
+      { header: 'L1\nCompleted', key: 'l1_comp', width: 12 },
+      { header: 'L1\nPass', key: 'l1_pass', width: 10 },
+      { header: 'L1 Pass % on Completed', key: 'l1_pct', width: 18 },
+      { header: 'L2\nEligible', key: 'l2_elig', width: 12 },
+      { header: 'L2\nCompleted', key: 'l2_comp', width: 12 },
+      { header: 'L2\nPass', key: 'l2_pass', width: 10 },
+      { header: 'L2 Pass % on Completed', key: 'l2_pct', width: 18 }
+    ];
+
+    wsTrainer.columns = tHeaders;
+
+    const thRow = wsTrainer.getRow(1);
+    thRow.height = 35;
+    thRow.eachCell((cell) => {
+      cell.font = { bold: true, size: 11, color: { argb: 'FF000000' } };
+      cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFD9D9D9' } };
+      cell.alignment = { vertical: 'middle', horizontal: 'center', wrapText: true };
+      cell.border = { top: { style: 'thin' }, left: { style: 'thin' }, bottom: { style: 'thin' }, right: { style: 'thin' } };
+    });
+
+    const trainerGroups = {};
+    participants.forEach(p => {
+      const key = `${p.agency || 'Unknown'}|||${p.trainer_name || 'Unknown'}`;
+      if (!trainerGroups[key]) {
+        trainerGroups[key] = {
+          agency: p.agency || '—',
+          trainer: p.trainer_name || '—',
+          rows: []
+        };
+      }
+      trainerGroups[key].rows.push(p);
+    });
+
+    const sortedTrainerGroups = Object.values(trainerGroups).sort((a, b) => {
+      if (a.agency !== b.agency) return a.agency.localeCompare(b.agency);
+      return a.trainer.localeCompare(b.trainer);
+    });
+
+    let tTotElig = 0;
+    let tL1 = { elig: 0, comp: 0, pass: 0 };
+    let tL2 = { elig: 0, comp: 0, pass: 0 };
+
+    sortedTrainerGroups.forEach((group, idx) => {
+      const rows = group.rows;
+      const l1Rows = rows.filter(p => p.level === 'L1');
+      const l2Rows = rows.filter(p => p.level === 'L2');
+
+      const l1Stats = getStats(l1Rows);
+      const l2Stats = getStats(l2Rows);
+
+      tTotElig += rows.length;
+      tL1.elig += l1Stats.eligible; tL1.comp += l1Stats.completed; tL1.pass += l1Stats.pass;
+      tL2.elig += l2Stats.eligible; tL2.comp += l2Stats.completed; tL2.pass += l2Stats.pass;
+
+      const row = wsTrainer.addRow({
+        sn: idx + 1,
+        agency: group.agency,
+        trainer: group.trainer,
+        tot_elig: rows.length,
+        l1_elig: l1Stats.eligible,
+        l1_comp: l1Stats.completed,
+        l1_pass: l1Stats.pass,
+        l1_pct: l1Stats.passPct,
+        l2_elig: l2Stats.eligible,
+        l2_comp: l2Stats.completed,
+        l2_pass: l2Stats.pass,
+        l2_pct: l2Stats.passPct
+      });
+
+      row.eachCell({ includeEmpty: true }, (cell, c) => {
+        cell.alignment = { vertical: 'middle', horizontal: 'center' };
+        cell.border = { top: { style: 'thin' }, left: { style: 'thin' }, bottom: { style: 'thin' }, right: { style: 'thin' } };
+        if (c === 8 || c === 12) cell.numFmt = '0%';
+      });
+      
+      row.getCell('agency').alignment = { vertical: 'middle', horizontal: 'left' };
+      row.getCell('trainer').alignment = { vertical: 'middle', horizontal: 'left' };
+    });
+
+    const tGT = wsTrainer.addRow({
+      sn: '',
+      agency: '',
+      trainer: '',
+      tot_elig: tTotElig,
+      l1_elig: tL1.elig, l1_comp: tL1.comp, l1_pass: tL1.pass, 
+      l1_pct: tL1.comp > 0 ? tL1.pass / tL1.comp : 0,
+      l2_elig: tL2.elig, l2_comp: tL2.comp, l2_pass: tL2.pass, 
+      l2_pct: tL2.comp > 0 ? tL2.pass / tL2.comp : 0
+    });
+
+    tGT.eachCell({ includeEmpty: true }, (cell, c) => {
+      cell.font = { bold: true };
+      cell.alignment = { vertical: 'middle', horizontal: 'center' };
+      cell.border = { top: { style: 'thin' }, left: { style: 'thin' }, bottom: { style: 'thin' }, right: { style: 'thin' } };
+      if (c === 8 || c === 12) cell.numFmt = '0%';
+    });
+    
+    tGT.getCell('tot_elig').alignment = { horizontal: 'center' };
+
+    // ==========================================
+    // SHEET 3: STATUS
     // ==========================================
     const wsStatus = wb.addWorksheet('Status');
 
     wsStatus.columns = [
-      { header: 'S.NO.', key: 'sno', width: 8 },
-      { header: 'MAIN ROUND DATE', key: 'date', width: 16 },
-      { header: 'REGION', key: 'region', width: 10 },
+      { header: 'SN', key: 'sn', width: 8 },
       { header: 'MSPIN', key: 'mpin', width: 15 },
-      { header: 'DEALER CODE', key: 'dealer_code', width: 18 },
-      { header: 'Dealer City', key: 'city', width: 18 },
-      { header: 'DEALER NAME', key: 'dealer_name', width: 40 },
-      { header: 'NAME', key: 'name', width: 28 },
-      { header: 'Eligible', key: 'role', width: 15 },
-      { header: 'Trainer Name', key: 'trainer_name', width: 22 },
-      { header: 'Agency', key: 'agency', width: 12 },
+      { header: 'region', key: 'region', width: 10 },
+      { header: 'dealer_code', key: 'dealer_code', width: 18 },
+      { header: 'dealer_name', key: 'dealer_name', width: 40 },
+      { header: 'city', key: 'city', width: 18 },
+      { header: 'role', key: 'role', width: 12 },
+      { header: 'Level', key: 'level', width: 10 },
+      { header: 'name', key: 'name', width: 25 },
+      { header: 'Date', key: 'date', width: 15 },
+      { header: 'Trainer', key: 'trainer', width: 22 },
+      { header: 'Agency', key: 'agency', width: 15 },
       { header: 'Time From', key: 'time_from', width: 12 },
-      { header: 'Time To', key: 'time_to', width: 12 },
-      { header: 'Time Slots Completed', key: 'slot_completed', width: 20 },
-      { header: 'Appeared Status', key: 'appeared_status', width: 18 },
-      { header: 'Certified Status', key: 'cert_status', width: 18 }
+      { header: 'Time TO', key: 'time_to', width: 12 },
+      { header: 'Attendance', key: 'attendance', width: 15 },
+      { header: 'Nexa_L1_RM&EVRM', key: 'Nexa_L1_RM_EVRM', width: 18 },
+      { header: 'Nexa_L1_SRM', key: 'Nexa_L1_SRM', width: 15 },
+      { header: 'Nexa_L2_RM_SRM_EVRM', key: 'Nexa_L2_RM_SRM_EVRM', width: 20 },
+      { header: 'Total Score', key: 'total_score', width: 15 },
+      { header: 'Overall Marks', key: 'overall_marks', width: 15 },
+      { header: 'Percentage', key: 'percentage', width: 12 },
+      { header: 'Final Result', key: 'final_result', width: 15 }
     ];
 
     const hRow = wsStatus.getRow(1);
     hRow.height = 30;
-    hRow.eachCell(cell => {
+    hRow.eachCell((cell) => {
       cell.font = { bold: true, size: 10, color: { argb: 'FF000000' } };
       cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFD9D9D9' } };
       cell.alignment = { vertical: 'middle', horizontal: 'center', wrapText: true };
       cell.border = { top: { style: 'thin' }, left: { style: 'thin' }, bottom: { style: 'thin' }, right: { style: 'thin' } };
     });
 
-    enriched.forEach((p, idx) => {
+    participants.forEach((p, idx) => {
+      // Determine attendance state
+      let attendanceStr = 'Pending';
+      let isPending = true;
+      
+      if (p.round_status === 'Completed') {
+        attendanceStr = 'Completed';
+        isPending = false;
+      } else if (p.round_status === 'In Progress') {
+        attendanceStr = 'In Progress';
+        isPending = false;
+      }
+
+      let rmProjectScore = null;
+      let srmProjectScore = null;
+      let l2ProjectScore = null;
+
+      const pRounds = projectRounds[p.project_name] || [];
+      const rm = roundMap[p.mpin] || {};
+
+      let currentProjectTotal = 0;
+      pRounds.forEach(rName => {
+        if (rm[rName] !== undefined && rm[rName] !== null) {
+          currentProjectTotal += Number(rm[rName]);
+        }
+      });
+
+      if (p.project_name === 'Nexa_L1_RM&EVRM') rmProjectScore = currentProjectTotal;
+      else if (p.project_name === 'Nexa_L1_SRM') srmProjectScore = currentProjectTotal;
+      else if (p.project_name === 'Nexa_L2_RM_SRM_EVRM') l2ProjectScore = currentProjectTotal;
+
+      const configMaxMarks = projectMaxMarks[p.project_name] || 0;
+
+      // If Pending, set all scores and results to empty (null)
+      const finalRmScore = isPending ? null : rmProjectScore;
+      const finalSrmScore = isPending ? null : srmProjectScore;
+      const finalL2Score = isPending ? null : l2ProjectScore;
+      const finalTotalScore = isPending ? null : currentProjectTotal;
+      const finalPercentage = isPending ? null : (p.percentage || 0) / 100;
+      const finalResult = isPending ? null : p.cert_status;
+
       const row = wsStatus.addRow({
-        sno: idx + 1,
-        date: toExcelDateOnly(date),
-        region: p.region,
+        sn: idx + 1,
         mpin: Number(p.mpin),
+        region: p.region,
         dealer_code: p.dealer_code,
-        city: p.city,
         dealer_name: p.dealer_name,
-        name: p.name,
+        city: p.city,
         role: p.role,
-        trainer_name: p.trainer_name || '—',
+        level: p.level,
+        name: p.name,
+        date: toExcelDateOnly(date),
+        trainer: p.trainer_name || '—',
         agency: p.agency || '—',
         time_from: p.time_from,
         time_to: p.time_to,
-        slot_completed: p.slotCompleted ? 'Yes' : 'No',
-        appeared_status: p.isAppeared ? 'Appeared' : 'Not Appeared',
-        cert_status: p.certStatusStr
+        attendance: attendanceStr,
+        
+        Nexa_L1_RM_EVRM: finalRmScore,
+        Nexa_L1_SRM: finalSrmScore,
+        Nexa_L2_RM_SRM_EVRM: finalL2Score,
+        total_score: finalTotalScore,
+        overall_marks: configMaxMarks, 
+        percentage: finalPercentage, 
+        final_result: finalResult
       });
 
-      row.eachCell({ includeEmpty: true }, cell => {
+      row.eachCell({ includeEmpty: true }, (cell, c) => {
         cell.alignment = { vertical: 'middle', horizontal: 'center' };
         cell.border = { top: { style: 'thin' }, left: { style: 'thin' }, bottom: { style: 'thin' }, right: { style: 'thin' } };
+        if (c === 10) cell.numFmt = 'dd-mmm-yy';
+        
+        // Apply formats only if it's a valid number
+        if (c === 21 && typeof cell.value === 'number') cell.numFmt = '0%'; 
+        if ((c === 19 || c === 20) && typeof cell.value === 'number') cell.numFmt = '0.00';
       });
 
-      row.getCell('date').numFmt = 'dd-mmm-yy';
       row.getCell('dealer_name').alignment = { vertical: 'middle', horizontal: 'left' };
       row.getCell('name').alignment = { vertical: 'middle', horizontal: 'left' };
       row.getCell('city').alignment = { vertical: 'middle', horizontal: 'left' };
     });
 
     // ==========================================
-    // SEND RESPONSE (UPDATED FILENAME)
+    // SEND RESPONSE
     // ==========================================
-
-    // 1. Get Level from the participants data
-    const level = participants[0]?.level || 'L1';
-
-    // 2. Format Date (e.g., "19th Nov") from the YYYY-MM-DD param — no timezone drift
-    const [, monthNum, dayNum] = date.split('-').map(Number);
-    const getSuffix = (d) => {
-      if (d > 3 && d < 21) return 'th';
-      switch (d % 10) {
-        case 1: return 'st';
-        case 2: return 'nd';
-        case 3: return 'rd';
-        default: return 'th';
-      }
-    };
-    const monthNames = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
-    const formattedDate = `${dayNum}${getSuffix(dayNum)} ${monthNames[monthNum - 1]}`;
-
-    // 3. Format API Hit Time (e.g., "1.50 PM") — local server time
-    let hours = now.getHours();
-    const minutes = String(now.getMinutes()).padStart(2, '0');
-    const ampm = hours >= 12 ? 'PM' : 'AM';
-    hours = hours % 12;
-    hours = hours ? hours : 12;
-    const formattedTime = `${hours}.${minutes} ${ampm}`;
-
-    // 4. Construct Filename
-    const filename = `Main Round ${level}_Status-${formattedDate} till ${formattedTime}.xlsx`;
-
+    const filename = `Nexa_Daily_Report_${date}.xlsx`;
     res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
     res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
 
@@ -3290,397 +3414,423 @@ exports.exportNexaDailyReport = async (req, res) => {
   }
 };
 
-exports.getNexaFilters = async (req, res) => {
-  try {
-    const { project } = req.query;
-
-    // If no project selected → return list of distinct projects
-    if (!project) {
-      const [projects] = await pool.query(
-        `SELECT DISTINCT project_name
-         FROM participants
-         WHERE project_name IS NOT NULL AND project_name LIKE 'Nexa%'
-         ORDER BY project_name`
-      );
-
-      return res.json({
-        success: true,
-        projects: projects.map(p => p.project_name)
-      });
-    }
-
-    // If project given → return distinct dates for that project
-    const [dates] = await pool.query(
-      `SELECT DISTINCT date
-       FROM participants
-       WHERE project_name = ?
-         AND date IS NOT NULL
-       ORDER BY date DESC`,
-      [project]
-    );
-
-    return res.json({
-      success: true,
-      project,
-      dates: dates.map(d => d.date)
-    });
-
-  } catch (err) {
-    console.error('[getNexaFilters]', err);
-    res.status(500).json({ success: false, error: err.message });
-  }
-};
-
-exports.exportNexaOverallAttendance = async (req, res) => {
-  try {
-    const today = new Date();
-    // UTC date-only "today" for reliable date comparisons with DATE columns
-    const todayUTC = new Date(Date.UTC(today.getFullYear(), today.getMonth(), today.getDate()));
-
-    // Helper: convert any DATE value (JS Date from mysql2, or 'YYYY-MM-DD' string)
-    // into a UTC-midnight Date so ExcelJS serializes the correct calendar day.
-    const toExcelDateOnly = (val) => {
-      if (!val) return null;
-      if (val instanceof Date) {
-        return new Date(Date.UTC(val.getFullYear(), val.getMonth(), val.getDate()));
-      }
-      const s = String(val).slice(0, 10);
-      const [y, m, d] = s.split('-').map(Number);
-      if (!y || !m || !d) return null;
-      return new Date(Date.UTC(y, m - 1, d));
-    };
-
-    // Fetch ALL Nexa data
-    const [participants] = await pool.query(
-      `SELECT 
-          p.*,
-          d.round_status,
-          t.name          AS faculty,
-          t.agency,
-          t.base_location
-       FROM participants p
-       LEFT JOIN dashboard d ON d.mpin = p.mpin
-       LEFT JOIN trainers  t ON t.username = p.trainer_id
-       WHERE p.project_name LIKE 'Nexa%'
-       ORDER BY p.date DESC, p.region, STR_TO_DATE(p.time_from, '%h:%i %p'), p.mpin`,
-      []
-    );
-
-    if (!participants.length) {
-      return res.status(404).json({ success: false, error: 'No data found' });
-    }
-
-    const wb = new ExcelJS.Workbook();
-
-    const buildSheet = (sheetName, eligibleHeader, levelRows) => {
-      const ws = wb.addWorksheet(sheetName);
-
-      ws.columns = [
-        { header: 'S.NO.',            key: 'sno',           width: 8 },
-        { header: 'Level',            key: 'level',         width: 8 },
-        { header: 'REGION',           key: 'region',        width: 10 },
-        { header: 'MSPIN',            key: 'mpin',          width: 15 },
-        { header: 'DEALER CODE',      key: 'dealer_code',   width: 18 },
-        { header: 'Dealer City',      key: 'city',          width: 18 },
-        { header: 'DEALER NAME',      key: 'dealer_name',   width: 40 },
-        { header: 'NAME',             key: 'name',          width: 28 },
-        { header: eligibleHeader,     key: 'eligible',      width: 16 },
-        { header: 'Date',             key: 'date',          width: 14 },
-        { header: 'Agency',           key: 'agency',        width: 12 },
-        { header: 'Faculty',          key: 'faculty',       width: 22 },
-        { header: 'Base location',    key: 'base_location', width: 20 },
-        { header: 'Time From',        key: 'time_from',     width: 12 },
-        { header: 'Time To',          key: 'time_to',       width: 12 },
-        { header: 'Attendance',       key: 'attendance',    width: 18 }
-      ];
-
-      const headerRow = ws.getRow(1);
-      headerRow.height = 30;
-      headerRow.eachCell(cell => {
-        cell.font = { bold: true, size: 10, color: { argb: 'FF000000' } };
-        cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFD9D9D9' } };
-        cell.alignment = { vertical: 'middle', horizontal: 'center', wrapText: true };
-        cell.border = {
-          top: { style: 'thin' }, left: { style: 'thin' },
-          bottom: { style: 'thin' }, right: { style: 'thin' }
-        };
-      });
-
-      levelRows.forEach((p, idx) => {
-        const participantDate = toExcelDateOnly(p.date);
-
-        const appeared = ['Completed', 'In Progress'].includes(p.round_status);
-
-        let attendanceStatus;
-        if (appeared) {
-          attendanceStatus = 'Appeared';
-        } else if (participantDate && participantDate > todayUTC) {
-          attendanceStatus = 'Pending';
-        } else {
-          attendanceStatus = 'Absent';
-        }
-
-        const row = ws.addRow({
-          sno:           idx + 1,
-          level:         p.level,
-          region:        p.region,
-          mpin:          Number(p.mpin),
-          dealer_code:   p.dealer_code,
-          city:          p.city,
-          dealer_name:   p.dealer_name,
-          name:          p.name,
-          eligible:      p.role || '',
-          date:          participantDate,
-          agency:        p.agency || '—',
-          faculty:       p.faculty || '—',
-          base_location: p.base_location || '—',
-          time_from:     p.time_from,
-          time_to:       p.time_to,
-          attendance:    attendanceStatus
-        });
-
-        row.eachCell({ includeEmpty: true }, cell => {
-          cell.alignment = { vertical: 'middle', horizontal: 'center' };
-          cell.border = {
-            top: { style: 'thin' }, left: { style: 'thin' },
-            bottom: { style: 'thin' }, right: { style: 'thin' }
-          };
-        });
-
-        row.getCell('dealer_name').alignment   = { vertical: 'middle', horizontal: 'left' };
-        row.getCell('name').alignment          = { vertical: 'middle', horizontal: 'left' };
-        row.getCell('city').alignment          = { vertical: 'middle', horizontal: 'left' };
-        row.getCell('faculty').alignment       = { vertical: 'middle', horizontal: 'left' };
-        row.getCell('base_location').alignment = { vertical: 'middle', horizontal: 'left' };
-
-        if (row.getCell('date').value) {
-          row.getCell('date').numFmt = 'dd-mmm-yy';
-        }
-      });
-
-      ws.views = [{ state: 'frozen', ySplit: 1 }];
-      ws.autoFilter = { from: 'A1', to: `P${levelRows.length + 1}` };
-    };
-
-    const l1Rows = participants.filter(p => p.level === 'L1');
-    const l2Rows = participants.filter(p => p.level === 'L2');
-
-    if (l1Rows.length) {
-      buildSheet('L1_Eligible', 'L1_Eligible', l1Rows);
-    }
-    if (l2Rows.length) {
-      buildSheet('L2_Eligible', 'L2_Eligible', l2Rows);
-    }
-    if (!l1Rows.length && !l2Rows.length) {
-      buildSheet('Nexa', 'Eligible', participants);
-    }
-
-    const filename = `Nexa_Overall_Attendance.xlsx`;
-    res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
-    res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
-
-    await wb.xlsx.write(res);
-    res.end();
-
-  } catch (err) {
-    console.error('[exportNexaOverallAttendance]', err);
-    res.status(500).json({ success: false, error: err.message });
-  }
-};
-
 exports.exportNexaOverallResult = async (req, res) => {
   try {
-    const { project } = req.query;
+    const nexaProjects = ['Nexa_L1_RM&EVRM', 'Nexa_L1_SRM', 'Nexa_L2_RM_SRM_EVRM'];
 
-    if (!project) {
-      return res.status(400).json({ success: false, error: 'Project query parameter is required' });
-    }
-
-    // --- 1. FETCH DATA (No need for R1 data anymore) ---
-    const [mainData] = await pool.query(
-      `SELECT p.region, p.role AS eligible, 
-              IFNULL(d.marks, 0) AS main_round, 
-              d.status AS main_cert_status, 
-              d.round_status AS main_round_status
-       FROM participants p
-       LEFT JOIN dashboard d ON d.mpin = p.mpin
-       WHERE p.project_name = ?`, 
-      [project]
-    );
-
+    // 1. FETCH PARTICIPANTS
     const [participants] = await pool.query(
-      `SELECT p.date AS main_round_date,
-              p.region AS region, 
-              p.mpin, p.dealer_code, p.city AS dealer_city,
-              p.dealer_name, p.name, p.role AS eligible, 
-              CASE WHEN d.round_status IN ('Completed', 'In Progress') THEN 'Appeared' ELSE 'Not Appeared' END AS appeared_status,
-              IFNULL(d.marks, 0) AS main_round,
-              CASE WHEN d.status = 'Pass' THEN 'Yes' ELSE 'No' END AS certified_status
+      `SELECT p.*, 
+              d.round_status, d.status AS cert_status, d.marks AS total_score, d.percentage,
+              t.name AS trainer_name, t.agency
        FROM participants p
        LEFT JOIN dashboard d ON d.mpin = p.mpin
-       WHERE p.project_name = ?
-       ORDER BY p.date DESC, p.region, p.mpin`,
-      [project]
+       LEFT JOIN trainers t ON t.username = p.trainer_id
+       WHERE p.project_name IN (?)
+       ORDER BY p.region, p.date, STR_TO_DATE(p.time_from, '%h:%i %p'), p.mpin`,
+      [nexaProjects]
     );
 
     if (!participants.length) {
-      return res.status(404).json({ success: false, error: 'No data found for this project' });
+      return res.status(404).json({ success: false, error: 'No data found for these projects' });
     }
 
-    const wb = new ExcelJS.Workbook();
+    // 2. FETCH ROUND SCORES
+    const mpins = participants.map(p => p.mpin);
+    const [rounds] = await pool.query(
+      `SELECT mpin, round_name, score FROM participant_rounds WHERE mpin IN (?)`,
+      [mpins]
+    );
+
+    const roundMap = {};
+    rounds.forEach(r => {
+      (roundMap[r.mpin] ||= {})[r.round_name] = r.score !== null ? Number(r.score) : null;
+    });
+
+    // 3. FETCH ROUND CONFIG
+    const [configs] = await pool.query(
+      `SELECT project_name, rounds, total_score FROM project_round_config WHERE project_name IN (?)`,
+      [nexaProjects]
+    );
+
+    const projectRounds = {};
+    const projectMaxMarks = {};
     
-    const roles = [...new Set(mainData.map(r => r.eligible).filter(Boolean))].sort();
-    const numRoles = roles.length;
+    configs.forEach(c => {
+      const parsed = typeof c.rounds === 'string' ? JSON.parse(c.rounds) : c.rounds;
+      projectRounds[c.project_name] = parsed.map(r => r.name);
+      projectMaxMarks[c.project_name] = Number(c.total_score) || 0;
+    });
+
+    const wb = new ExcelJS.Workbook();
+
+    // 4. DYNAMICALLY EXTRACT ROLES FOR SUMMARY
+    const l1RolesSet = new Set();
+    const l2RolesSet = new Set();
+
+    participants.forEach(p => {
+      if (p.level === 'L1' && p.role) l1RolesSet.add(p.role.trim());
+      if (p.level === 'L2' && p.role) l2RolesSet.add(p.role.trim());
+    });
+
+    const l1Roles = Array.from(l1RolesSet).sort();
+    const l2Roles = Array.from(l2RolesSet).sort();
 
     // ==========================================
     // SHEET 1: SUMMARY
     // ==========================================
     const wsSummary = wb.addWorksheet('Summary');
 
-    // ✅ REMOVED: Eligible (R1) & R1 Appeared from header1
-    const header1 = [
-      'REGION', 
-      'Eligible Main Round', ...Array(numRoles).fill(''),
-      'Appeared Main Round', ...Array(numRoles).fill(''),
-      'Certified Main Round', ...Array(numRoles).fill(''),
-      'Certified % From Appeared' // ✅ REMOVED: Certified % from R1 Eligible
-    ];
+    const h1 = ['Date', 'Region'];
+    const h2 = ['', ''];
 
-    // ✅ REMOVED: R1 columns from header2
-    const header2 = [
-      '', ...roles, 'Total', ...roles, 'Total', ...roles, 'Total', ''
-    ];
+    // L1 Headers
+    h1.push('L1', ...Array(l1Roles.length - 1).fill(''), 'L1 Total Registered');
+    h2.push(...l1Roles, '');
+    h1.push('L1', ...Array(l1Roles.length - 1).fill(''), 'L1 Total Completed');
+    h2.push(...l1Roles, '');
+    h1.push('L1', ...Array(l1Roles.length - 1).fill(''), 'L1 Total Pass');
+    h2.push(...l1Roles, '');
+    h1.push('L1 Pass % on Completed');
+    h2.push('');
 
-    wsSummary.addRow(header1);
-    wsSummary.addRow(header2);
+    // L2 Headers
+    h1.push('L2', ...Array(l2Roles.length - 1).fill(''), 'L2 Total Registered');
+    h2.push(...l2Roles, '');
+    h1.push('L2', ...Array(l2Roles.length - 1).fill(''), 'L2 Total Completed');
+    h2.push(...l2Roles, '');
+    h1.push('L2', ...Array(l2Roles.length - 1).fill(''), 'L2 Total Pass');
+    h2.push(...l2Roles, '');
+    h1.push('L2 Pass % on Completed');
+    h2.push('');
+
+    // Overall Headers
+    h1.push('Overall(l1&l2)', '', '', '', '');
+    h2.push('Total Registered', 'Total Completed', 'Total Absent', 'Total Pass', 'Pass % On Completion');
+
+    wsSummary.addRow(h1);
+    wsSummary.addRow(h2);
 
     wsSummary.mergeCells('A1:A2');
-    let col = 2;
-    // ✅ Changed loop from 5 to 3 (Eligible, Appeared, Certified)
-    for(let i=0; i<3; i++) { wsSummary.mergeCells(1, col, 1, col + numRoles); col += numRoles + 1; }
-    wsSummary.mergeCells(1, col, 2, col);
+    wsSummary.mergeCells('B1:B2');
+
+    let currentCol = 3;
+    const mergeGroup = (count, isSingle = false) => {
+      if (count > 1 && !isSingle) {
+        wsSummary.mergeCells(1, currentCol, 1, currentCol + count - 1);
+      }
+      currentCol += count;
+    };
+
+    mergeGroup(l1Roles.length + 1);
+    mergeGroup(l1Roles.length + 1);
+    mergeGroup(l1Roles.length + 1);
+    mergeGroup(1, true);
+    
+    mergeGroup(l2Roles.length + 1);
+    mergeGroup(l2Roles.length + 1);
+    mergeGroup(l2Roles.length + 1);
+    mergeGroup(1, true);
+    
+    mergeGroup(5);
 
     [1, 2].forEach(rowNum => {
       wsSummary.getRow(rowNum).eachCell({ includeEmpty: true }, (cell) => {
         cell.font = { bold: true, size: 10, color: { argb: 'FF000000' } };
+        cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFD9D9D9' } };
         cell.alignment = { vertical: 'middle', horizontal: 'center', wrapText: true };
         cell.border = { top: { style: 'thin' }, left: { style: 'thin' }, bottom: { style: 'thin' }, right: { style: 'thin' } };
-        cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFD9D9D9' } };
       });
     });
 
-    const regions = [...new Set(mainData.map(r => r.region))].filter(Boolean).sort();
-
-    // ✅ Changed gt array size from 5 to 3
-    let gt = Array(3).fill().map(() => Array(numRoles).fill(0));
-    let gtT = Array(3).fill(0);
-
-    const summaryRows = [];
-
-    regions.forEach(region => {
-      const mRows = mainData.filter(r => r.region === region);
-
-      const eligMain = roles.map(role => mRows.filter(r => r.eligible === role).length);
-      const appMain = roles.map(role => mRows.filter(r => r.eligible === role && ['Completed', 'In Progress'].includes(r.main_round_status)).length);
-      const certMain = roles.map(role => mRows.filter(r => r.eligible === role && r.main_cert_status === 'Pass').length);
-
-      const totEligMain = eligMain.reduce((a, b) => a + b, 0);
-      const totAppMain = appMain.reduce((a, b) => a + b, 0);
-      const totCert = certMain.reduce((a, b) => a + b, 0);
-
-      [eligMain, appMain, certMain].forEach((arr, i) => {
-        arr.forEach((v, j) => gt[i][j] += v);
-        gtT[i] += arr.reduce((a,b)=>a+b, 0);
-      });
-
-      summaryRows.push([
-        region,
-        ...eligMain, totEligMain,
-        ...appMain, totAppMain,
-        ...certMain, totCert,
-        totAppMain > 0 ? totCert / totAppMain : 0
-      ]);
+    // Group by REGION
+    const regionGroups = {};
+    participants.forEach(p => {
+      if (!regionGroups[p.region]) regionGroups[p.region] = { region: p.region, rows: [] };
+      regionGroups[p.region].rows.push(p);
     });
 
-    summaryRows.push([
-      'Grand Total',
-      ...gt[0], gtT[0],
-      ...gt[1], gtT[1],
-      ...gt[2], gtT[2],
-      gtT[1] > 0 ? gtT[2] / gtT[1] : 0
-    ]);
+    const sortedRegions = Object.values(regionGroups).sort((a, b) => a.region.localeCompare(b.region));
 
-    summaryRows.forEach((data, idx) => {
-      const r = wsSummary.addRow(data);
-      const isGrand = idx === summaryRows.length - 1;
-      r.eachCell({ includeEmpty: true }, (cell, colNum) => {
+    const gt = {
+      l1_reg: {}, l1_comp: {}, l1_pass: {}, l1_reg_t: 0, l1_comp_t: 0, l1_pass_t: 0,
+      l2_reg: {}, l2_comp: {}, l2_pass: {}, l2_reg_t: 0, l2_comp_t: 0, l2_pass_t: 0,
+      ov_reg: 0, ov_comp: 0, ov_abs: 0, ov_pass: 0
+    };
+    
+    l1Roles.forEach(r => { gt.l1_reg[r] = 0; gt.l1_comp[r] = 0; gt.l1_pass[r] = 0; });
+    l2Roles.forEach(r => { gt.l2_reg[r] = 0; gt.l2_comp[r] = 0; gt.l2_pass[r] = 0; });
+
+    const formatDateRange = (dateStrings) => {
+      const uniqueDates = [...new Set(dateStrings)].sort();
+      const months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+      
+      const datesInfo = uniqueDates.map(dStr => {
+        const [y, m, d] = dStr.split('-').map(Number);
+        return { year: y, month: m, day: d };
+      });
+
+      if (datesInfo.length === 1) {
+        const d = datesInfo[0];
+        return `${d.day}-${months[d.month - 1]}-${String(d.year).slice(-2)}`;
+      } else {
+        const month = months[datesInfo[0].month - 1];
+        const year = String(datesInfo[0].year).slice(-2);
+        const days = datesInfo.map(d => d.day).join(' & ');
+        return `${days} ${month}-${year}`;
+      }
+    };
+
+    // Pre-calculate exact column indexes
+    const l1PctCol = 2 + (l1Roles.length + 1) * 3 + 1;
+    const l2PctCol = l1PctCol + (l2Roles.length + 1) * 3 + 1;
+    const ovRegCol = l2PctCol + 1;
+    const ovCompCol = ovRegCol + 1;
+    const ovAbsCol = ovCompCol + 1;
+    const ovPassCol = ovAbsCol + 1;
+    const ovPctCol = ovPassCol + 1;
+
+    sortedRegions.forEach(group => {
+      const rows = group.rows;
+      const dateStrings = rows.map(p => String(p.date).slice(0, 10));
+      const formattedDate = formatDateRange(dateStrings);
+
+      const l1Rows = rows.filter(r => r.level === 'L1');
+      const l2Rows = rows.filter(r => r.level === 'L2');
+
+      const getCount = (data, rolesList, condition) => {
+        const counts = {};
+        rolesList.forEach(r => counts[r] = 0);
+        let total = 0;
+        data.forEach(p => {
+          if (condition(p)) {
+            const roleKey = p.role ? p.role.trim() : '';
+            if (counts[roleKey] !== undefined) {
+              counts[roleKey]++;
+              total++;
+            }
+          }
+        });
+        return { counts, total };
+      };
+
+      const isComp = (p) => p.round_status === 'Completed';
+      const isPass = (p) => p.round_status === 'Completed' && p.cert_status === 'Pass';
+
+      const l1_reg = getCount(l1Rows, l1Roles, () => true);
+      const l1_comp = getCount(l1Rows, l1Roles, isComp);
+      const l1_pass = getCount(l1Rows, l1Roles, isPass);
+
+      const l2_reg = getCount(l2Rows, l2Roles, () => true);
+      const l2_comp = getCount(l2Rows, l2Roles, isComp);
+      const l2_pass = getCount(l2Rows, l2Roles, isPass);
+
+      const total_reg = rows.length;
+      const total_comp = rows.filter(isComp).length;
+      const total_abs = total_reg - total_comp;
+      const total_pass = rows.filter(isPass).length;
+
+      l1Roles.forEach(r => {
+        gt.l1_reg[r] += l1_reg.counts[r]; gt.l1_comp[r] += l1_comp.counts[r]; gt.l1_pass[r] += l1_pass.counts[r];
+      });
+      gt.l1_reg_t += l1_reg.total; gt.l1_comp_t += l1_comp.total; gt.l1_pass_t += l1_pass.total;
+
+      l2Roles.forEach(r => {
+        gt.l2_reg[r] += l2_reg.counts[r]; gt.l2_comp[r] += l2_comp.counts[r]; gt.l2_pass[r] += l2_pass.counts[r];
+      });
+      gt.l2_reg_t += l2_reg.total; gt.l2_comp_t += l2_comp.total; gt.l2_pass_t += l2_pass.total;
+
+      gt.ov_reg += total_reg; gt.ov_comp += total_comp; gt.ov_abs += total_abs; gt.ov_pass += total_pass;
+
+      const rowData = [formattedDate, group.region];
+      
+      l1Roles.forEach(r => rowData.push(l1_reg.counts[r])); rowData.push(l1_reg.total);
+      l1Roles.forEach(r => rowData.push(l1_comp.counts[r])); rowData.push(l1_comp.total);
+      l1Roles.forEach(r => rowData.push(l1_pass.counts[r])); rowData.push(l1_pass.total);
+      rowData.push(l1_comp.total > 0 ? l1_pass.total / l1_comp.total : 0);
+
+      l2Roles.forEach(r => rowData.push(l2_reg.counts[r])); rowData.push(l2_reg.total);
+      l2Roles.forEach(r => rowData.push(l2_comp.counts[r])); rowData.push(l2_comp.total);
+      l2Roles.forEach(r => rowData.push(l2_pass.counts[r])); rowData.push(l2_pass.total);
+      rowData.push(l2_comp.total > 0 ? l2_pass.total / l2_comp.total : 0);
+
+      rowData.push(total_reg, total_comp, total_abs, total_pass, total_comp > 0 ? total_pass / total_comp : 0);
+
+      const row = wsSummary.addRow(rowData);
+
+      row.eachCell({ includeEmpty: true }, (cell, c) => {
         cell.alignment = { vertical: 'middle', horizontal: 'center' };
         cell.border = { top: { style: 'thin' }, left: { style: 'thin' }, bottom: { style: 'thin' }, right: { style: 'thin' } };
-        if (isGrand) cell.font = { bold: true };
         
-        // ✅ Fixed formatting check for the last column
-        if (colNum >= 2 + (numRoles + 1) * 3) {
+        if ([l1PctCol, l2PctCol, ovPctCol].includes(c)) {
           cell.numFmt = '0%';
         }
       });
     });
 
+    // Grand Total Row
+    const gtRowData = ['Grand Total', ''];
+    l1Roles.forEach(r => gtRowData.push(gt.l1_reg[r])); gtRowData.push(gt.l1_reg_t);
+    l1Roles.forEach(r => gtRowData.push(gt.l1_comp[r])); gtRowData.push(gt.l1_comp_t);
+    l1Roles.forEach(r => gtRowData.push(gt.l1_pass[r])); gtRowData.push(gt.l1_pass_t);
+    gtRowData.push(gt.l1_comp_t > 0 ? gt.l1_pass_t / gt.l1_comp_t : 0);
+
+    l2Roles.forEach(r => gtRowData.push(gt.l2_reg[r])); gtRowData.push(gt.l2_reg_t);
+    l2Roles.forEach(r => gtRowData.push(gt.l2_comp[r])); gtRowData.push(gt.l2_comp_t);
+    l2Roles.forEach(r => gtRowData.push(gt.l2_pass[r])); gtRowData.push(gt.l2_pass_t);
+    gtRowData.push(gt.l2_comp_t > 0 ? gt.l2_pass_t / gt.l2_comp_t : 0);
+
+    gtRowData.push(gt.ov_reg, gt.ov_comp, gt.ov_abs, gt.ov_pass, gt.ov_comp > 0 ? gt.ov_pass / gt.ov_comp : 0);
+
+    const gtRow = wsSummary.addRow(gtRowData);
+
+    gtRow.eachCell({ includeEmpty: true }, (cell, c) => {
+      cell.font = { bold: true };
+      cell.alignment = { vertical: 'middle', horizontal: 'center' };
+      cell.border = { top: { style: 'thin' }, left: { style: 'thin' }, bottom: { style: 'thin' }, right: { style: 'thin' } };
+      if ([l1PctCol, l2PctCol, ovPctCol].includes(c)) cell.numFmt = '0%';
+    });
+
+    wsSummary.getColumn(1).width = 20;
+    wsSummary.getColumn(2).width = 10;
+    for (let i = 3; i <= gtRowData.length; i++) wsSummary.getColumn(i).width = 11;
+
     // ==========================================
-    // SHEET 2: STATUS (Detailed)
+    // SHEET 2: STATUS (UPDATED COLUMNS)
     // ==========================================
     const wsStatus = wb.addWorksheet('Status');
-    
+
     wsStatus.columns = [
-      { header: 'S.NO.', key: 'sno', width: 8 },
-      { header: 'MAIN ROUND DATE', key: 'main_round_date', width: 18 },
-      { header: 'REGION', key: 'region', width: 10 },
+      { header: 'SN', key: 'sn', width: 8 },
       { header: 'MSPIN', key: 'mpin', width: 15 },
-      { header: 'DEALER CODE', key: 'dealer_code', width: 15 },
-      { header: 'Dealer City', key: 'dealer_city', width: 18 },
-      { header: 'DEALER NAME', key: 'dealer_name', width: 45 },
-      { header: 'NAME', key: 'name', width: 25 },
-      { header: 'Eligible', key: 'eligible', width: 18 },
-      { header: 'Status', key: 'appeared_status', width: 18 },
-      { header: 'Main Round', key: 'main_round', width: 12 },
-      { header: 'Certified Status', key: 'certified_status', width: 18 }
+      { header: 'region', key: 'region', width: 10 },
+      { header: 'dealer_code', key: 'dealer_code', width: 18 },
+      { header: 'dealer_name', key: 'dealer_name', width: 40 },
+      { header: 'city', key: 'city', width: 18 },
+      { header: 'role', key: 'role', width: 12 },
+      { header: 'Level', key: 'level', width: 10 },
+      { header: 'name', key: 'name', width: 25 },
+      { header: 'Date', key: 'date', width: 15 },
+      { header: 'Trainer', key: 'trainer', width: 22 },
+      { header: 'Agency', key: 'agency', width: 15 },
+      { header: 'Time From', key: 'time_from', width: 12 },
+      { header: 'Time TO', key: 'time_to', width: 12 },
+      { header: 'Attendance', key: 'attendance', width: 15 },
+      { header: 'Nexa_L1_RM&EVRM', key: 'Nexa_L1_RM_EVRM', width: 18 },
+      { header: 'Nexa_L1_SRM', key: 'Nexa_L1_SRM', width: 15 },
+      { header: 'Nexa_L2_RM_SRM_EVRM', key: 'Nexa_L2_RM_SRM_EVRM', width: 20 },
+      { header: 'Total Score', key: 'total_score', width: 15 },
+      { header: 'Overall Marks', key: 'overall_marks', width: 15 },
+      { header: 'Percentage', key: 'percentage', width: 12 },
+      { header: 'L', key: 'result', width: 10 } 
     ];
 
     const hRow = wsStatus.getRow(1);
     hRow.height = 30;
     hRow.eachCell((cell) => {
-      cell.font = { bold: true, color: { argb: 'FF000000' } };
+      cell.font = { bold: true, size: 10, color: { argb: 'FF000000' } };
       cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFD9D9D9' } };
       cell.alignment = { vertical: 'middle', horizontal: 'center', wrapText: true };
       cell.border = { top: { style: 'thin' }, left: { style: 'thin' }, bottom: { style: 'thin' }, right: { style: 'thin' } };
     });
 
-    participants.forEach((r, idx) => {
-      const isAppeared = r.appeared_status === 'Appeared';
-      const displayScore = isAppeared ? Number(r.main_round): '';
-      const displayCertified = isAppeared ? r.certified_status : '';
-
-      const row = wsStatus.addRow({
-        sno: idx + 1,
-        main_round_date: r.main_round_date ? new Date(r.main_round_date) : '',
-        region: r.region, mpin: Number(r.mpin), dealer_code: r.dealer_code, dealer_city: r.dealer_city,
-        dealer_name: r.dealer_name, name: r.name, eligible: r.eligible,
-        appeared_status: r.appeared_status, main_round: displayScore, certified_status: displayCertified
-      });
-
-      row.eachCell({ includeEmpty: true }, (cell) => {
-        cell.alignment = { vertical: 'middle', horizontal: 'center' };
-        cell.border = { top: { style: 'thin' }, left: { style: 'thin' }, bottom: { style: 'thin' }, right: { style: 'thin' } };
-      });
-
-      if (row.getCell('main_round_date').value) row.getCell('main_round_date').numFmt = 'dd-mmm-yy';
-      row.getCell('dealer_name').alignment = { vertical: 'middle', horizontal: 'left' };
-      row.getCell('name').alignment = { vertical: 'middle', horizontal: 'left' };
+    const sortedParticipants = [...participants].sort((a, b) => {
+      const dateCompare = new Date(b.date) - new Date(a.date);
+      if (dateCompare !== 0) return dateCompare;
+      return a.region.localeCompare(b.region);
     });
 
-    const safeProject = String(project).replace(/[^a-z0-9]+/gi, '_');
+    sortedParticipants.forEach((p, idx) => {
+      // Determine attendance state based on your conditions
+      let attendanceStr = 'Pending';
+      let isPending = true;
+      
+      if (p.round_status === 'Completed') {
+        attendanceStr = 'Completed';
+        isPending = false;
+      } else if (p.round_status === 'In Progress') {
+        attendanceStr = 'In Progress';
+        isPending = false;
+      }
+
+      let projectScoreRmEvrm = null; 
+      let projectScoreSrm = null; 
+      let projectScoreL2 = null;
+
+      const pRounds = projectRounds[p.project_name] || [];
+      const rm = roundMap[p.mpin] || {};
+
+      let currentProjectTotal = 0;
+      pRounds.forEach(rName => {
+        if (rm[rName] !== undefined && rm[rName] !== null) {
+          currentProjectTotal += Number(rm[rName]);
+        }
+      });
+
+      // Assign scores
+      if (p.project_name === 'Nexa_L1_RM&EVRM') projectScoreRmEvrm = currentProjectTotal;
+      else if (p.project_name === 'Nexa_L1_SRM') projectScoreSrm = currentProjectTotal;
+      else if (p.project_name === 'Nexa_L2_RM_SRM_EVRM') projectScoreL2 = currentProjectTotal;
+
+      const configMaxMarks = projectMaxMarks[p.project_name] || 0;
+
+      // If pending, leave all score columns empty (null)
+      const finalScoreRmEvrm = isPending ? null : projectScoreRmEvrm;
+      const finalScoreSrm = isPending ? null : projectScoreSrm;
+      const finalScoreL2 = isPending ? null : projectScoreL2;
+      const finalTotalScore = isPending ? null : currentProjectTotal;
+      const finalPercentage = isPending ? null : (p.percentage || 0) / 100;
+      const finalResult = isPending ? null : p.cert_status;
+
+      const row = wsStatus.addRow({
+        sn: idx + 1,
+        mpin: Number(p.mpin),
+        region: p.region,
+        dealer_code: p.dealer_code,
+        dealer_name: p.dealer_name,
+        city: p.city,
+        role: p.role,
+        level: p.level,
+        name: p.name,
+        date: String(p.date).slice(0, 10),
+        trainer: p.trainer_name || '—',
+        agency: p.agency || '—',
+        time_from: p.time_from,
+        time_to: p.time_to,
+        attendance: attendanceStr, 
+        
+        Nexa_L1_RM_EVRM: finalScoreRmEvrm,
+        Nexa_L1_SRM: finalScoreSrm,
+        Nexa_L2_RM_SRM_EVRM: finalScoreL2,
+        
+        total_score: finalTotalScore,
+        overall_marks: configMaxMarks, 
+        percentage: finalPercentage, 
+        result: finalResult
+      });
+
+      row.eachCell({ includeEmpty: true }, (cell, c) => {
+        cell.alignment = { vertical: 'middle', horizontal: 'center' };
+        cell.border = { top: { style: 'thin' }, left: { style: 'thin' }, bottom: { style: 'thin' }, right: { style: 'thin' } };
+        if (c === 10) cell.numFmt = 'dd-mmm-yy';
+        
+        // Apply formatting only if there's an actual number in the cell
+        if (c === 21 && typeof cell.value === 'number') cell.numFmt = '0%'; 
+        if ([19, 20].includes(c) && typeof cell.value === 'number') cell.numFmt = '0.00';
+      });
+
+      row.getCell('dealer_name').alignment = { vertical: 'middle', horizontal: 'left' };
+      row.getCell('name').alignment = { vertical: 'middle', horizontal: 'left' };
+      row.getCell('city').alignment = { vertical: 'middle', horizontal: 'left' };
+    });
+
+    // ==========================================
+    // SEND RESPONSE
+    // ==========================================
+    const filename = `Nexa_Overall_Result.xlsx`;
     res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
-    res.setHeader('Content-Disposition', `attachment; filename="Overall_Result_${safeProject}.xlsx"`);
-    
+    res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+
     await wb.xlsx.write(res);
     res.end();
 

@@ -24,9 +24,8 @@ router.get('/tv-filters', reportController.getTVFilters);
 
 // ✅ NEXA Report API
 router.get('/nexa-filters', reportController.getNexaFilters);
-router.get('/nexa-overall-attendance', reportController.exportNexaOverallAttendance);
+router.get('/nexa-overall-result', reportController.exportNexaOverallResult);
 router.get('/export-nexa-daily-report', reportController.exportNexaDailyReport); // ✅ ADDED
-router.get('/export-nexa-overall-result', reportController.exportNexaOverallResult);
 
 
 router.get('/download-template-round1', reportController.downloadRound1Sample);
