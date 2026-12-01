@@ -3401,7 +3401,40 @@ exports.exportNexaDailyReport = async (req, res) => {
     // ==========================================
     // SEND RESPONSE
     // ==========================================
-    const filename = `Nexa_Daily_Report_${date}.xlsx`;
+    // ==========================================
+    // SEND RESPONSE (Dynamic Filename)
+    // ==========================================
+    const nowTime = new Date();
+
+    // Date formatting helpers
+    const dateObj = new Date(date + 'T00:00:00');
+    const day = dateObj.getDate();
+    const monthNames = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    const month = monthNames[dateObj.getMonth()];
+    const yearShort = String(dateObj.getFullYear()).slice(-2);
+    
+    const getSuffix = (d) => {
+      if (d > 3 && d < 21) return 'th';
+      switch (d % 10) {
+        case 1: return 'st';
+        case 2: return 'nd';
+        case 3: return 'rd';
+        default: return 'th';
+      }
+    };
+    
+    const formattedDate = `${day}${getSuffix(day)}_${month}_${yearShort}`;
+
+    // API Hit Time formatting
+    let hours = nowTime.getHours();
+    const minutes = String(nowTime.getMinutes()).padStart(2, '0');
+    const ampm = hours >= 12 ? 'pm' : 'am';
+    hours = hours % 12;
+    hours = hours ? hours : 12; 
+    const formattedTime = `${hours}.${minutes}${ampm}`;
+
+    const filename = `Nexa Contest Main Round _${formattedDate} till ${formattedTime}.xlsx`;
+    
     res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
     res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
 
@@ -3827,7 +3860,7 @@ exports.exportNexaOverallResult = async (req, res) => {
     // ==========================================
     // SEND RESPONSE
     // ==========================================
-    const filename = `Nexa_Overall_Result.xlsx`;
+    const filename = `NEXA_R2_Consolidated report.xlsx`;
     res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
     res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
 
