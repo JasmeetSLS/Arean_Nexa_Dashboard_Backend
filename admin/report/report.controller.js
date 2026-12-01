@@ -3497,7 +3497,7 @@ exports.exportNexaOverallResult = async (req, res) => {
 
     const wb = new ExcelJS.Workbook();
 
-    // 4. DYNAMICALLY EXTRACT ROLES FOR SUMMARY
+    // 4. DYNAMICALLY EXTRACT ROLES
     const l1RolesSet = new Set();
     const l2RolesSet = new Set();
 
@@ -3517,23 +3517,29 @@ exports.exportNexaOverallResult = async (req, res) => {
     const h1 = ['Date', 'Region'];
     const h2 = ['', ''];
 
-    // L1 Headers
-    h1.push('L1', ...Array(l1Roles.length - 1).fill(''), 'L1 Total Registered');
-    h2.push(...l1Roles, '');
-    h1.push('L1', ...Array(l1Roles.length - 1).fill(''), 'L1 Total Completed');
-    h2.push(...l1Roles, '');
-    h1.push('L1', ...Array(l1Roles.length - 1).fill(''), 'L1 Total Pass');
-    h2.push(...l1Roles, '');
+    // ✅ L1 Headers (Merged across roles + Total)
+    h1.push('L1 Total Registered', ...Array(l1Roles.length).fill('')); 
+    h2.push(...l1Roles, 'Total');
+    
+    h1.push('L1 Total Completed', ...Array(l1Roles.length).fill('')); 
+    h2.push(...l1Roles, 'Total');
+    
+    h1.push('L1 Total Pass', ...Array(l1Roles.length).fill('')); 
+    h2.push(...l1Roles, 'Total');
+    
     h1.push('L1 Pass % on Completed');
     h2.push('');
 
-    // L2 Headers
-    h1.push('L2', ...Array(l2Roles.length - 1).fill(''), 'L2 Total Registered');
-    h2.push(...l2Roles, '');
-    h1.push('L2', ...Array(l2Roles.length - 1).fill(''), 'L2 Total Completed');
-    h2.push(...l2Roles, '');
-    h1.push('L2', ...Array(l2Roles.length - 1).fill(''), 'L2 Total Pass');
-    h2.push(...l2Roles, '');
+    // ✅ L2 Headers (Merged across roles + Total)
+    h1.push('L2 Total Registered', ...Array(l2Roles.length).fill(''));
+    h2.push(...l2Roles, 'Total');
+    
+    h1.push('L2 Total Completed', ...Array(l2Roles.length).fill(''));
+    h2.push(...l2Roles, 'Total');
+    
+    h1.push('L2 Total Pass', ...Array(l2Roles.length).fill(''));
+    h2.push(...l2Roles, 'Total');
+    
     h1.push('L2 Pass % on Completed');
     h2.push('');
 
@@ -3548,23 +3554,26 @@ exports.exportNexaOverallResult = async (req, res) => {
     wsSummary.mergeCells('B1:B2');
 
     let currentCol = 3;
-    const mergeGroup = (count, isSingle = false) => {
-      if (count > 1 && !isSingle) {
-        wsSummary.mergeCells(1, currentCol, 1, currentCol + count - 1);
+    const mergeGroup = (roleCount, isSingle = false) => {
+      if (!isSingle && roleCount > 1) {
+        wsSummary.mergeCells(1, currentCol, 1, currentCol + roleCount - 1);
       }
-      currentCol += count;
+      currentCol += roleCount;
     };
 
-    mergeGroup(l1Roles.length + 1);
-    mergeGroup(l1Roles.length + 1);
-    mergeGroup(l1Roles.length + 1);
-    mergeGroup(1, true);
+    // L1 Merges
+    mergeGroup(l1Roles.length + 1); // Registered
+    mergeGroup(l1Roles.length + 1); // Completed
+    mergeGroup(l1Roles.length + 1); // Pass
+    mergeGroup(1, true);            // Pass %
     
-    mergeGroup(l2Roles.length + 1);
-    mergeGroup(l2Roles.length + 1);
-    mergeGroup(l2Roles.length + 1);
-    mergeGroup(1, true);
+    // L2 Merges
+    mergeGroup(l2Roles.length + 1); // Registered
+    mergeGroup(l2Roles.length + 1); // Completed
+    mergeGroup(l2Roles.length + 1); // Pass
+    mergeGroup(1, true);            // Pass %
     
+    // Overall Merges
     mergeGroup(5);
 
     [1, 2].forEach(rowNum => {
@@ -3614,14 +3623,10 @@ exports.exportNexaOverallResult = async (req, res) => {
       }
     };
 
-    // Pre-calculate exact column indexes
+    // Pre-calculate exact column indexes for percentage columns
     const l1PctCol = 2 + (l1Roles.length + 1) * 3 + 1;
     const l2PctCol = l1PctCol + (l2Roles.length + 1) * 3 + 1;
-    const ovRegCol = l2PctCol + 1;
-    const ovCompCol = ovRegCol + 1;
-    const ovAbsCol = ovCompCol + 1;
-    const ovPassCol = ovAbsCol + 1;
-    const ovPctCol = ovPassCol + 1;
+    const ovPctCol = l2PctCol + 5;
 
     sortedRegions.forEach(group => {
       const rows = group.rows;
@@ -3677,16 +3682,19 @@ exports.exportNexaOverallResult = async (req, res) => {
 
       const rowData = [formattedDate, group.region];
       
+      // L1 Counts
       l1Roles.forEach(r => rowData.push(l1_reg.counts[r])); rowData.push(l1_reg.total);
       l1Roles.forEach(r => rowData.push(l1_comp.counts[r])); rowData.push(l1_comp.total);
       l1Roles.forEach(r => rowData.push(l1_pass.counts[r])); rowData.push(l1_pass.total);
       rowData.push(l1_comp.total > 0 ? l1_pass.total / l1_comp.total : 0);
 
+      // L2 Counts
       l2Roles.forEach(r => rowData.push(l2_reg.counts[r])); rowData.push(l2_reg.total);
       l2Roles.forEach(r => rowData.push(l2_comp.counts[r])); rowData.push(l2_comp.total);
       l2Roles.forEach(r => rowData.push(l2_pass.counts[r])); rowData.push(l2_pass.total);
       rowData.push(l2_comp.total > 0 ? l2_pass.total / l2_comp.total : 0);
 
+      // Overall Counts
       rowData.push(total_reg, total_comp, total_abs, total_pass, total_comp > 0 ? total_pass / total_comp : 0);
 
       const row = wsSummary.addRow(rowData);
@@ -3703,6 +3711,7 @@ exports.exportNexaOverallResult = async (req, res) => {
 
     // Grand Total Row
     const gtRowData = ['Grand Total', ''];
+    
     l1Roles.forEach(r => gtRowData.push(gt.l1_reg[r])); gtRowData.push(gt.l1_reg_t);
     l1Roles.forEach(r => gtRowData.push(gt.l1_comp[r])); gtRowData.push(gt.l1_comp_t);
     l1Roles.forEach(r => gtRowData.push(gt.l1_pass[r])); gtRowData.push(gt.l1_pass_t);
@@ -3724,9 +3733,9 @@ exports.exportNexaOverallResult = async (req, res) => {
       if ([l1PctCol, l2PctCol, ovPctCol].includes(c)) cell.numFmt = '0%';
     });
 
-    wsSummary.getColumn(1).width = 20;
+    wsSummary.getColumn(1).width = 22;
     wsSummary.getColumn(2).width = 10;
-    for (let i = 3; i <= gtRowData.length; i++) wsSummary.getColumn(i).width = 11;
+    for (let i = 3; i <= gtRowData.length; i++) wsSummary.getColumn(i).width = 12;
 
     // ==========================================
     // SHEET 2: STATUS (UPDATED COLUMNS)
@@ -3774,7 +3783,6 @@ exports.exportNexaOverallResult = async (req, res) => {
     });
 
     sortedParticipants.forEach((p, idx) => {
-      // Determine attendance state based on your conditions
       let attendanceStr = 'Pending';
       let isPending = true;
       
@@ -3800,14 +3808,12 @@ exports.exportNexaOverallResult = async (req, res) => {
         }
       });
 
-      // Assign scores
       if (p.project_name === 'Nexa_L1_RM&EVRM') projectScoreRmEvrm = currentProjectTotal;
       else if (p.project_name === 'Nexa_L1_SRM') projectScoreSrm = currentProjectTotal;
       else if (p.project_name === 'Nexa_L2_RM_SRM_EVRM') projectScoreL2 = currentProjectTotal;
 
       const configMaxMarks = projectMaxMarks[p.project_name] || 0;
 
-      // If pending, leave all score columns empty (null)
       const finalScoreRmEvrm = isPending ? null : projectScoreRmEvrm;
       const finalScoreSrm = isPending ? null : projectScoreSrm;
       const finalScoreL2 = isPending ? null : projectScoreL2;
@@ -3847,7 +3853,6 @@ exports.exportNexaOverallResult = async (req, res) => {
         cell.border = { top: { style: 'thin' }, left: { style: 'thin' }, bottom: { style: 'thin' }, right: { style: 'thin' } };
         if (c === 10) cell.numFmt = 'dd-mmm-yy';
         
-        // Apply formatting only if there's an actual number in the cell
         if (c === 21 && typeof cell.value === 'number') cell.numFmt = '0%'; 
         if ([19, 20].includes(c) && typeof cell.value === 'number') cell.numFmt = '0.00';
       });
@@ -3857,9 +3862,6 @@ exports.exportNexaOverallResult = async (req, res) => {
       row.getCell('city').alignment = { vertical: 'middle', horizontal: 'left' };
     });
 
-    // ==========================================
-    // SEND RESPONSE
-    // ==========================================
     const filename = `NEXA_R2_Consolidated report.xlsx`;
     res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
     res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
