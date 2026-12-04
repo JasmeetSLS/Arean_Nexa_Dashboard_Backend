@@ -1971,7 +1971,7 @@ exports.exportTVWinners = async (req, res) => {
       groups[key].push(p);
     });
 
-    // 6. Sort and Rank
+    // 6. Sort and Rank (only Certified = Yes users get 1st/2nd/3rd)
     Object.keys(groups).forEach(key => {
       groups[key].sort((a, b) => {
         if (a.isAppeared !== b.isAppeared) return a.isAppeared ? -1 : 1;
@@ -1988,13 +1988,16 @@ exports.exportTVWinners = async (req, res) => {
       for (let i = 0; i < groups[key].length; i++) {
         const p = groups[key][i];
 
-        if (!p.isAppeared) {
+        // ✅ Only Certified = Yes users are eligible for ranking
+        p.isCertified = p.isAppeared && p.cert_status === 'Pass';
+
+        if (!p.isCertified) {
           p.winner = '';
           p.remarks = '';
-          continue;
+          continue;              // do NOT advance rank
         }
 
-        if (lastRow && lastRow.isAppeared) {
+        if (lastRow && lastRow.isCertified) {
           if (p.total !== lastRow.total) rank++;
           else if (p.round1_score !== lastRow.round1_score) rank++;
           else if (p.lastRoundScore !== lastRow.lastRoundScore) rank++;
@@ -2004,22 +2007,26 @@ exports.exportTVWinners = async (req, res) => {
         if (rank <= 3) {
           p.winner = rank === 1 ? '1st' : rank === 2 ? '2nd' : '3rd';
 
-          const hasDobTie = groups[key].some(other =>
-            other.isAppeared && other.total === p.total && other.round1_score === p.round1_score &&
+          // Tie-breaks compared only against other certified participants
+          const certifiedPeers = groups[key].filter(o => o.isCertified);
+
+          const hasDobTie = certifiedPeers.some(other =>
+            other !== p && other.total === p.total && other.round1_score === p.round1_score &&
             other.lastRoundScore === p.lastRoundScore && other.dob.getTime() !== p.dob.getTime()
           );
 
           if (hasDobTie) {
             p.remarks = "Selected based on DOB tie-breaker as per rules when marks were equal.";
           } else {
-            const hasR1Tie = groups[key].some(other =>
-              other.isAppeared && other.total === p.total && other.round1_score !== p.round1_score
+            const hasR1Tie = certifiedPeers.some(other =>
+              other !== p && other.total === p.total && other.round1_score !== p.round1_score
             );
             if (hasR1Tie) {
               p.remarks = "Selected based on Round 1 Score tie-breaker when main round marks were equal.";
             } else {
-              const hasLastRoundTie = groups[key].some(other =>
-                other.isAppeared && other.total === p.total && other.round1_score === p.round1_score && other.lastRoundScore !== p.lastRoundScore
+              const hasLastRoundTie = certifiedPeers.some(other =>
+                other !== p && other.total === p.total && other.round1_score === p.round1_score &&
+                other.lastRoundScore !== p.lastRoundScore
               );
               if (hasLastRoundTie) {
                 p.remarks = "Selected based on Last Round Score tie-breaker when main rounds and R1 were equal.";
@@ -2046,15 +2053,14 @@ exports.exportTVWinners = async (req, res) => {
     // ==========================================
     const wb = new ExcelJS.Workbook();
 
-    // ---- Summary sheet ----
+    // ---- Summary sheet ---- (UNCHANGED)
     const wsSummary = wb.addWorksheet('Summary');
     const rolesList = [...new Set(processedData.map(p => p.role).filter(Boolean))].sort();
     const nRoles = rolesList.length;
     const allRegions = [...new Set(processedData.map(p => p.region))].sort();
 
-    // ✅ REMOVED 'CONTEST LOCATION'
     const hr1 = [
-      'REGION', 
+      'REGION',
       'Mapped', ...Array(Math.max(nRoles - 1, 0)).fill(''), 'Total',
       'Appeared', ...Array(Math.max(nRoles - 1, 0)).fill(''), 'Total', 'Appeared %',
       'Certified', ...Array(Math.max(nRoles - 1, 0)).fill(''), 'Total', 'Certified % from Appeared'
@@ -2064,9 +2070,8 @@ exports.exportTVWinners = async (req, res) => {
     wsSummary.addRow(hr1);
     wsSummary.addRow(hr2);
 
-    // ✅ UPDATED MERGE LOGIC FOR NEW COLUMNS
     wsSummary.mergeCells('A1:A2');
-    let cIdx = 2; // Starts at column 2 now (B)
+    let cIdx = 2;
     wsSummary.mergeCells(1, cIdx, 1, cIdx + nRoles); cIdx += nRoles + 1;
     wsSummary.mergeCells(1, cIdx, 1, cIdx + nRoles); cIdx += nRoles + 1;
     wsSummary.mergeCells(1, cIdx, 2, cIdx); cIdx += 1;
@@ -2085,7 +2090,6 @@ exports.exportTVWinners = async (req, res) => {
     const gtMapped = Array(nRoles).fill(0), gtApp = Array(nRoles).fill(0), gtCert = Array(nRoles).fill(0);
     let gtMappedT = 0, gtAppT = 0, gtCertT = 0;
 
-    // ✅ UPDATED INDEXES FOR NEW COLUMNS
     const appPctCol = 2 + (nRoles + 1) * 2;
     const certPctCol = 2 + (nRoles + 1) * 3 + 1;
 
@@ -2103,7 +2107,6 @@ exports.exportTVWinners = async (req, res) => {
       app.forEach((v, i) => gtApp[i] += v); gtAppT += tApp;
       cert.forEach((v, i) => gtCert[i] += v); gtCertT += tCert;
 
-      // ✅ REMOVED 'Online'
       const row = wsSummary.addRow([
         reg, ...mapped, tMap, ...app, tApp, tMap > 0 ? tApp / tMap : 0, ...cert, tCert, tApp > 0 ? tCert / tApp : 0
       ]);
@@ -2115,7 +2118,6 @@ exports.exportTVWinners = async (req, res) => {
       });
     });
 
-    // ✅ REMOVED 'Online' FROM GRAND TOTAL
     const gtRow = wsSummary.addRow([
       'Grand Total', ...gtMapped, gtMappedT, ...gtApp, gtAppT, gtMappedT > 0 ? gtAppT / gtMappedT : 0, ...gtCert, gtCertT, gtAppT > 0 ? gtCertT / gtAppT : 0
     ]);
@@ -2126,7 +2128,7 @@ exports.exportTVWinners = async (req, res) => {
       if (c === appPctCol || c === certPctCol) cell.numFmt = '0%';
     });
 
-    // ---- Individual role sheets ----
+    // ---- Individual role sheets ---- (UNCHANGED)
     const uniqueRoles = [...new Set(sortedData.map(p => p.role || 'Unknown'))].sort();
 
     uniqueRoles.forEach(role => {
@@ -2199,19 +2201,19 @@ exports.exportTVWinners = async (req, res) => {
           date: new Date(p.date),
           level: p.level,
           region: p.region,
-          mpin: Number(p.mpin), // ✅ Converted to Number
+          mpin: Number(p.mpin),
           dealer_code: p.dealer_code,
           dealer_name: p.dealer_name,
           city: p.city,
           channel: p.channel,
           name: p.name,
           role: p.role,
-          total: Number(total), // ✅ Converted to Number
+          total: Number(total),
           overall: overall,
           certified: p.isAppeared ? (p.cert_status === 'Pass' ? 'Yes' : 'No') : 'Not Appeared',
           dob: p.dob.getTime() === new Date('1900-01-01').getTime() ? '—' : p.dob,
           last_round: p.lastRoundScore,
-           r1: Number(p.round1_score),
+          r1: Number(p.round1_score),
           percentage: pct,
           winner: p.winner || '',
           remarks: p.remarks || ''
@@ -2219,7 +2221,6 @@ exports.exportTVWinners = async (req, res) => {
 
         roleRounds.forEach(rName => {
           const key = rName.replace(/\s+/g, '_').toLowerCase();
-          // ✅ Converted to Number if present
           rowData[key] = p.rm[rName] !== undefined && p.rm[rName] !== null ? Number(p.rm[rName]) : '';
         });
 
@@ -2232,9 +2233,8 @@ exports.exportTVWinners = async (req, res) => {
 
         if (row.getCell('date').value) row.getCell('date').numFmt = 'dd-mmm-yy';
         if (row.getCell('dob').value !== '—') row.getCell('dob').numFmt = 'dd-mmm-yy';
-        
-        // ✅ Changed to '0%' to show 98%
-        row.getCell('percentage').numFmt = '0%'; 
+
+        row.getCell('percentage').numFmt = '0%';
 
         row.getCell('dealer_name').alignment = { vertical: 'middle', horizontal: 'left' };
         row.getCell('name').alignment = { vertical: 'middle', horizontal: 'left' };
@@ -2246,7 +2246,7 @@ exports.exportTVWinners = async (req, res) => {
 
     res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
     res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
-    
+
     await wb.xlsx.write(res);
     res.end();
 
@@ -2696,7 +2696,7 @@ exports.exportTVWinnersZIP = async (req, res) => {
       groups[key].push(p);
     });
 
-    // Sort and Rank
+    // Sort and Rank (only Certified = Yes users get 1st/2nd/3rd)
     Object.keys(groups).forEach(key => {
       groups[key].sort((a, b) => {
         if (a.isAppeared !== b.isAppeared) return a.isAppeared ? -1 : 1;
@@ -2713,14 +2713,17 @@ exports.exportTVWinnersZIP = async (req, res) => {
 
       for (let i = 0; i < groups[key].length; i++) {
         const p = groups[key][i];
-        
-        if (!p.isAppeared) {
+
+        // ✅ Only Certified = Yes users are eligible for ranking
+        p.isCertified = p.isAppeared && p.cert_status === 'Pass';
+
+        if (!p.isCertified) {
           p.winner = '';
           p.remarks = '';
-          continue;
+          continue;              // do NOT advance rank
         }
 
-        if (lastRow && lastRow.isAppeared) {
+        if (lastRow && lastRow.isCertified) {
           if (p.total !== lastRow.total) rank++;
           else if (p.round1_score !== lastRow.round1_score) rank++;
           else if (p.lastRoundScore !== lastRow.lastRoundScore) rank++;
@@ -2729,23 +2732,26 @@ exports.exportTVWinnersZIP = async (req, res) => {
         
         if (rank <= 3) {
           p.winner = rank === 1 ? '1st' : rank === 2 ? '2nd' : '3rd';
+
+          // Tie-breaks compared only against other certified participants
+          const certifiedPeers = groups[key].filter(o => o.isCertified);
           
-          const hasDobTie = groups[key].some(other => 
-            other.isAppeared && other.total === p.total && other.round1_score === p.round1_score && 
+          const hasDobTie = certifiedPeers.some(other => 
+            other !== p && other.total === p.total && other.round1_score === p.round1_score && 
             other.lastRoundScore === p.lastRoundScore && other.dob.getTime() !== p.dob.getTime()
           );
 
           if (hasDobTie) {
             p.remarks = "Selected based on DOB tie-breaker as per rules when marks were equal.";
           } else {
-            const hasR1Tie = groups[key].some(other => 
-              other.isAppeared && other.total === p.total && other.round1_score !== p.round1_score
+            const hasR1Tie = certifiedPeers.some(other => 
+              other !== p && other.total === p.total && other.round1_score !== p.round1_score
             );
             if (hasR1Tie) {
                p.remarks = "Selected based on Round 1 Score tie-breaker when main round marks were equal.";
             } else {
-               const hasLastRoundTie = groups[key].some(other => 
-                  other.isAppeared && other.total === p.total && other.round1_score === p.round1_score && other.lastRoundScore !== p.lastRoundScore
+               const hasLastRoundTie = certifiedPeers.some(other => 
+                  other !== p && other.total === p.total && other.round1_score === p.round1_score && other.lastRoundScore !== p.lastRoundScore
                );
                if (hasLastRoundTie) {
                  p.remarks = "Selected based on Last Round Score tie-breaker when main rounds and R1 were equal.";
