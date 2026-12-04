@@ -1971,6 +1971,11 @@ exports.exportTVWinners = async (req, res) => {
       groups[key].push(p);
     });
 
+    // ✅ Mark certification for EVERY participant BEFORE ranking so peer lookups work
+    processedData.forEach(p => {
+      p.isCertified = p.isAppeared && p.cert_status === 'Pass';
+    });
+
     // 6. Sort and Rank (only Certified = Yes users get 1st/2nd/3rd)
     Object.keys(groups).forEach(key => {
       groups[key].sort((a, b) => {
@@ -1988,9 +1993,7 @@ exports.exportTVWinners = async (req, res) => {
       for (let i = 0; i < groups[key].length; i++) {
         const p = groups[key][i];
 
-        // ✅ Only Certified = Yes users are eligible for ranking
-        p.isCertified = p.isAppeared && p.cert_status === 'Pass';
-
+        // ✅ Only Certified = Yes users are eligible for ranking (already computed above)
         if (!p.isCertified) {
           p.winner = '';
           p.remarks = '';
@@ -2007,33 +2010,34 @@ exports.exportTVWinners = async (req, res) => {
         if (rank <= 3) {
           p.winner = rank === 1 ? '1st' : rank === 2 ? '2nd' : '3rd';
 
-          // Tie-breaks compared only against other certified participants
-          const certifiedPeers = groups[key].filter(o => o.isCertified);
+          // ✅ Tie-breaks scoped by priority: only peers tied on ALL higher criteria
+          const certifiedPeers = groups[key].filter(o => o.isCertified && o !== p);
 
-          const hasDobTie = certifiedPeers.some(other =>
-            other !== p && other.total === p.total && other.round1_score === p.round1_score &&
-            other.lastRoundScore === p.lastRoundScore && other.dob.getTime() !== p.dob.getTime()
+          const sameTotalPeers = certifiedPeers.filter(o => o.total === p.total);
+
+          const dobLevelPeers = sameTotalPeers.filter(o =>
+            o.round1_score === p.round1_score &&
+            o.lastRoundScore === p.lastRoundScore &&
+            o.dob.getTime() !== p.dob.getTime()
           );
 
-          if (hasDobTie) {
+          const r1LevelPeers = sameTotalPeers.filter(o =>
+            o.round1_score !== p.round1_score
+          );
+
+          const lastRoundLevelPeers = sameTotalPeers.filter(o =>
+            o.round1_score === p.round1_score &&
+            o.lastRoundScore !== p.lastRoundScore
+          );
+
+          if (dobLevelPeers.length > 0) {
             p.remarks = "Selected based on DOB tie-breaker as per rules when marks were equal.";
+          } else if (r1LevelPeers.length > 0) {
+            p.remarks = "Selected based on Round 1 Score tie-breaker when main round marks were equal.";
+          } else if (lastRoundLevelPeers.length > 0) {
+            p.remarks = "Selected based on Last Round Score tie-breaker when main rounds and R1 were equal.";
           } else {
-            const hasR1Tie = certifiedPeers.some(other =>
-              other !== p && other.total === p.total && other.round1_score !== p.round1_score
-            );
-            if (hasR1Tie) {
-              p.remarks = "Selected based on Round 1 Score tie-breaker when main round marks were equal.";
-            } else {
-              const hasLastRoundTie = certifiedPeers.some(other =>
-                other !== p && other.total === p.total && other.round1_score === p.round1_score &&
-                other.lastRoundScore !== p.lastRoundScore
-              );
-              if (hasLastRoundTie) {
-                p.remarks = "Selected based on Last Round Score tie-breaker when main rounds and R1 were equal.";
-              } else {
-                p.remarks = '';
-              }
-            }
+            p.remarks = '';
           }
         } else {
           p.winner = '';
@@ -2696,6 +2700,11 @@ exports.exportTVWinnersZIP = async (req, res) => {
       groups[key].push(p);
     });
 
+    // ✅ Mark certification for EVERY participant BEFORE ranking so peer lookups work
+    processedData.forEach(p => {
+      p.isCertified = p.isAppeared && p.cert_status === 'Pass';
+    });
+
     // Sort and Rank (only Certified = Yes users get 1st/2nd/3rd)
     Object.keys(groups).forEach(key => {
       groups[key].sort((a, b) => {
@@ -2714,9 +2723,7 @@ exports.exportTVWinnersZIP = async (req, res) => {
       for (let i = 0; i < groups[key].length; i++) {
         const p = groups[key][i];
 
-        // ✅ Only Certified = Yes users are eligible for ranking
-        p.isCertified = p.isAppeared && p.cert_status === 'Pass';
-
+        // ✅ Only Certified = Yes users are eligible for ranking (already computed above)
         if (!p.isCertified) {
           p.winner = '';
           p.remarks = '';
@@ -2733,32 +2740,34 @@ exports.exportTVWinnersZIP = async (req, res) => {
         if (rank <= 3) {
           p.winner = rank === 1 ? '1st' : rank === 2 ? '2nd' : '3rd';
 
-          // Tie-breaks compared only against other certified participants
-          const certifiedPeers = groups[key].filter(o => o.isCertified);
-          
-          const hasDobTie = certifiedPeers.some(other => 
-            other !== p && other.total === p.total && other.round1_score === p.round1_score && 
-            other.lastRoundScore === p.lastRoundScore && other.dob.getTime() !== p.dob.getTime()
+          // ✅ Tie-breaks scoped by priority: only peers tied on ALL higher criteria
+          const certifiedPeers = groups[key].filter(o => o.isCertified && o !== p);
+
+          const sameTotalPeers = certifiedPeers.filter(o => o.total === p.total);
+
+          const dobLevelPeers = sameTotalPeers.filter(o =>
+            o.round1_score === p.round1_score &&
+            o.lastRoundScore === p.lastRoundScore &&
+            o.dob.getTime() !== p.dob.getTime()
           );
 
-          if (hasDobTie) {
+          const r1LevelPeers = sameTotalPeers.filter(o =>
+            o.round1_score !== p.round1_score
+          );
+
+          const lastRoundLevelPeers = sameTotalPeers.filter(o =>
+            o.round1_score === p.round1_score &&
+            o.lastRoundScore !== p.lastRoundScore
+          );
+
+          if (dobLevelPeers.length > 0) {
             p.remarks = "Selected based on DOB tie-breaker as per rules when marks were equal.";
+          } else if (r1LevelPeers.length > 0) {
+            p.remarks = "Selected based on Round 1 Score tie-breaker when main round marks were equal.";
+          } else if (lastRoundLevelPeers.length > 0) {
+            p.remarks = "Selected based on Last Round Score tie-breaker when main rounds and R1 were equal.";
           } else {
-            const hasR1Tie = certifiedPeers.some(other => 
-              other !== p && other.total === p.total && other.round1_score !== p.round1_score
-            );
-            if (hasR1Tie) {
-               p.remarks = "Selected based on Round 1 Score tie-breaker when main round marks were equal.";
-            } else {
-               const hasLastRoundTie = certifiedPeers.some(other => 
-                  other !== p && other.total === p.total && other.round1_score === p.round1_score && other.lastRoundScore !== p.lastRoundScore
-               );
-               if (hasLastRoundTie) {
-                 p.remarks = "Selected based on Last Round Score tie-breaker when main rounds and R1 were equal.";
-               } else {
-                 p.remarks = '';
-               }
-            }
+            p.remarks = '';
           }
         } else {
           p.winner = '';
@@ -2907,7 +2916,7 @@ exports.exportTVWinnersZIP = async (req, res) => {
             date: new Date(p.date),
             level: p.level,
             region: p.region,
-            mpin: Number(p.mpin), // ✅ Converted to Number
+            mpin: Number(p.mpin),
             dealer_code: p.dealer_code,
             dealer_name: p.dealer_name,
             city: p.city,
